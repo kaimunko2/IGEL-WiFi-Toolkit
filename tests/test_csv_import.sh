@@ -37,16 +37,29 @@ assert_eq "survey: ap_site with comma" "Kassel, Haus 1" "$(csv_col "$S" ap_site)
 assert_eq "survey: radio_noise_floor" "-92" "$(csv_col "$S" radio_noise_floor)"
 
 # --- damaged exports do not abort the import
+# Fake `date` whose output contains lowercase "u" and the type names, so the
+# log assertions cannot depend on the date text.
+REAL_DATE="$(command -v date)"
+mkdir -p "$T_TMP/fakedate"
+printf '#!/bin/sh\n[ $# -eq 0 ] && { echo "Mon Jun  1 10:00:00 UTC 2026 unknown ap radio client"; exit 0; }\nexec %s "$@"\n' "$REAL_DATE" > "$T_TMP/fakedate/date"
+chmod +x "$T_TMP/fakedate/date"
+OLD_PATH="$PATH"; PATH="$T_TMP/fakedate:$PATH"
 rm -rf "$T_OUT"; mkdir -p "$T_OUT"
 run_toolkit import "$EXP/damaged"
+PATH="$OLD_PATH"
 find_rundir
 LOG="$T_RUNDIR/import.log"
 assert_eq "damaged import exits 0" "0" "$T_RC"
-log="$(cat "$LOG" 2>/dev/null)"
-assert_eq "import.log: radio_ok.csv detected as radio" "1" "$(printf '%s\n' "$log" | grep -c 'radio .*radio_ok\.csv')"
-assert_eq "import.log: unknown.csv detected as unknown" "1" "$(printf '%s\n' "$log" | grep -c '^[^u]*unknown .*unknown\.csv' )"
-assert_eq "import.log: empty.csv detected as unknown" "1" "$(printf '%s\n' "$log" | grep -c '^[^u]*unknown .*empty\.csv')"
-assert_eq "import.log: ap_short.csv detected as ap" "1" "$(printf '%s\n' "$log" | grep -c '[ ]ap .*ap_short\.csv')"
+assert_contains "fake date was used in import.log" "$(cat "$LOG")" "Mon Jun  1 10:00:00 UTC 2026"
+# log_has TYPE FILE: number of log lines ending in " TYPE <export dir>/FILE"
+log_has() { awk -v s=" $1 $EXP/damaged/$2" 'length($0) >= length(s) && substr($0, length($0) - length(s) + 1) == s {c++} END {print c+0}' "$LOG"; }
+assert_eq "import.log: radio_ok.csv detected as radio" "1" "$(log_has radio radio_ok.csv)"
+assert_eq "import.log: unknown.csv detected as unknown" "1" "$(log_has unknown unknown.csv)"
+assert_eq "import.log: empty.csv detected as unknown" "1" "$(log_has unknown empty.csv)"
+assert_eq "import.log: ap_short.csv detected as ap" "1" "$(log_has ap ap_short.csv)"
+assert_eq "AP map: short row and unterminated-quote row kept with empty fields" \
+  "APBAD2;aa:bb:cc:dd:ee:30;AP-5;;;;;;;;;
+APSHORT1;aa:bb:cc:dd:ee:20;AP-505;;;;;;;;;" "$(cat "$T_RUNDIR/aruba_ap_inventory.map")"
 assert_eq "valid radio row imported" "APKAS001019;aa:bb:cc:dd:ee:10;5 GHz;80 MHz;149;35;18;-92;Up;2;1" \
   "$(cat "$T_RUNDIR/aruba_radio.map")"
 badap="$(awk -F';' 'NF!=12 {c++} END{print c+0}' "$T_RUNDIR/aruba_ap_inventory.map")"
