@@ -1,0 +1,7 @@
+Station aa:bb:cc:dd:ee:10 (on wlan0)
+	inactive time:	40 ms
+	tx retries:	120
+	tx failed:	1
+	signal:  	-46 [-47, -48] dBm
+	signal avg:	-46 dBm
+	beacon signal avg:	-45 dBm

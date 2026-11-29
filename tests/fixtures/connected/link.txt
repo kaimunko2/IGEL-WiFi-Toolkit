@@ -1,0 +1,8 @@
+Connected to aa:bb:cc:dd:ee:10 (on wlan0)
+	SSID: vitosokk
+	freq: 5745
+	RX: 123456 bytes (1000 packets)
+	TX: 65432 bytes (500 packets)
+	signal: -46 dBm
+	rx bitrate: 1200.9 MBit/s 80MHz HE-MCS 11 HE-NSS 2 HE-GI 0 HE-DCM 0
+	tx bitrate: 907.4 MBit/s 80MHz HE-MCS 9 HE-NSS 2 HE-GI 0 HE-DCM 0

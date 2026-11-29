@@ -1,0 +1,14 @@
+BSS aa:bb:cc:dd:ee:10(on wlan0) -- associated
+	TSF: 1234567 usec (0d, 00:00:01)
+	freq: 5745
+	beacon interval: 100 TUs
+	signal: -46.00 dBm
+	last seen: 100 ms ago
+	SSID: vitosokk
+BSS aa:bb:cc:dd:ff:20(on wlan0)
+	TSF: 7654321 usec (0d, 00:00:02)
+	freq: 2437
+	beacon interval: 100 TUs
+	signal: -85.00 dBm
+	last seen: 200 ms ago
+	SSID: vitosokk

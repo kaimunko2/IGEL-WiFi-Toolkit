@@ -1,0 +1,12 @@
+#!/bin/sh
+# Mock iw: prints fixture files from $MOCK_FIXTURES.
+# Usage seen by the toolkit: iw dev <if> link|info|scan | iw dev <if> station dump
+f=""
+case "$3" in
+  link) f=link.txt ;;
+  info) f=info.txt ;;
+  scan) f=scan.txt ;;
+  station) f=station.txt ;;
+esac
+[ -n "$f" ] && [ -n "$MOCK_FIXTURES" ] && [ -f "$MOCK_FIXTURES/$f" ] || exit 1
+cat "$MOCK_FIXTURES/$f"
