@@ -45,3 +45,24 @@ assert_not_contains() { # name haystack needle
 
 # finish: exit status of a test file.
 finish() { [ "$T_FAILS" -eq 0 ]; exit $?; }
+
+# count_rundirs: number of run directories inside $T_OUT.
+count_rundirs() {
+  find "$T_OUT" -maxdepth 1 -type d -name 'igel_aruba_toolkit_*' | wc -l | tr -d ' '
+}
+
+# archive_listing FILE: prints the member list of a .zip or .tar.gz archive.
+archive_listing() {
+  case "$1" in
+    *.zip) unzip -Z1 "$1" ;;
+    *) tar -tzf "$1" ;;
+  esac
+}
+
+# archive_member FILE MEMBER: prints the content of one archive member.
+archive_member() {
+  case "$1" in
+    *.zip) unzip -p "$1" "$2" ;;
+    *) tar -xzOf "$1" "$2" ;;
+  esac
+}

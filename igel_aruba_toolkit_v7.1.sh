@@ -24,7 +24,6 @@ VERSION="7.1"
 RUN_TS="$(date +%Y%m%d_%H%M%S)"
 OUTDIR="${IGEL_TOOLKIT_OUTDIR:-/tmp}"
 BASE="${OUTDIR}/igel_aruba_toolkit_${RUN_TS}"
-mkdir -p "$BASE" 2>/dev/null
 
 AP_MAP="$BASE/aruba_ap_inventory.map"
 RADIO_MAP="$BASE/aruba_radio.map"
@@ -39,9 +38,14 @@ AP_NEIGHBORS="$BASE/ap_neighbors.csv"
 CLIENT_HISTORY="$BASE/client_history.csv"
 ROAM_TIMELINE="$BASE/roaming_timeline.csv"
 
-: > "$AP_MAP"
-: > "$RADIO_MAP"
-: > "$CLIENT_MAP"
+# Run directory and map files are created lazily by the commands that need
+# them (survey, point, assess, import); help and errors create nothing.
+init_run_dir() {
+  mkdir -p "$BASE" 2>/dev/null || { echo "FEHLER: Ausgabeordner $BASE kann nicht angelegt werden" >&2; exit 1; }
+  : > "$AP_MAP"
+  : > "$RADIO_MAP"
+  : > "$CLIENT_MAP"
+}
 
 cmd_exists() { command -v "$1" >/dev/null 2>&1; }
 safe_name() { echo "$1" | sed 's/[^A-Za-z0-9_.-]/_/g'; }
@@ -68,15 +72,16 @@ Kommandos:
   point [iface] "location" [ping_target] [export_dir]
       Einzelmessung fuer einen Messpunkt.
 
-  package
-      ZIP oder TAR.GZ erzeugen.
+  package run_dir
+      Vorhandenes Ausgabeverzeichnis als ZIP oder TAR.GZ archivieren.
 
 Beispiele:
   ./igel_aruba_toolkit_v7.1.sh survey wlan0 2 600 "" "Station_A"
   ./igel_aruba_toolkit_v7.1.sh survey wlan0 2 600 "" "Station_A" /tmp/central_exports
 
 Ausgabeordner:
-  $BASE
+  ${OUTDIR}/igel_aruba_toolkit_<YYYYMMDD_HHMMSS>
+  (wird erst beim Start von import, assess, survey oder point angelegt)
 EOF
 }
 
@@ -127,8 +132,8 @@ extract_mcs() { echo "$1" | awk '{for(i=1;i<=NF;i++){if($i~"MCS" && (i+1)<=NF) p
 extract_nss() { echo "$1" | awk '{for(i=1;i<=NF;i++){if($i~"NSS" && (i+1)<=NF) print $(i+1)}}' | head -1; }
 
 parse_scan_to_file() {
-  IFACE="$1"; OUTFILE="$2"
-  iw dev "$IFACE" scan 2>/dev/null | awk '
+  _psf_if="$1"; _psf_out="$2"
+  iw dev "$_psf_if" scan 2>/dev/null | awk '
     /^BSS / {
       if (bssid != "") print bssid ";" ssid ";" signal ";" freq
       bssid=$2
@@ -138,7 +143,7 @@ parse_scan_to_file() {
     /freq:/ {freq=$2}
     /signal:/ {signal=$2}
     /^[ \t]*SSID:/ {ssid=$0; sub(/^[ \t]*SSID: /, "", ssid)}
-    END {if (bssid != "") print bssid ";" ssid ";" signal ";" freq}' > "$OUTFILE"
+    END {if (bssid != "") print bssid ";" ssid ";" signal ";" freq}' > "$_psf_out"
 }
 
 detect_csv_type() {
@@ -554,12 +559,28 @@ survey() {
   survey_header "$OUT"; write_headers
   echo "Starte Survey, Ausgabe: $OUT"; sleep 1
   START_EPOCH="$(date +%s)"
-  while true; do
+  SURVEY_SIG=""
+  trap 'SURVEY_SIG=INT' INT
+  trap 'SURVEY_SIG=TERM' TERM
+  while [ -z "$SURVEY_SIG" ]; do
     single_measurement "$IFACE" "$LOCATION" "$TARGET" "$OUT" "$LOG" "$LAST_BSSID_FILE" "$LAST_RETRIES_FILE" "$INTERVAL" "$EXPORT_STATE"
+    [ -n "$SURVEY_SIG" ] && break
     if [ "$DURATION" -gt 0 ] 2>/dev/null; then NOW_EPOCH="$(date +%s)"; ELAPSED=$((NOW_EPOCH - START_EPOCH)); [ "$ELAPSED" -ge "$DURATION" ] && break; fi
-    sleep "$INTERVAL"
+    # sleep in the background so a signal interrupts the wait immediately
+    sleep "$INTERVAL" &
+    _sv_sleep_pid=$!
+    wait "$_sv_sleep_pid" 2>/dev/null
+    [ -n "$SURVEY_SIG" ] && kill "$_sv_sleep_pid" 2>/dev/null
   done
+  trap - INT TERM
+  rm -f "$BASE"/tmp_* 2>/dev/null
   echo "Survey beendet: $OUT"
+  if [ -n "$SURVEY_SIG" ]; then
+    echo "Signal $SURVEY_SIG empfangen, Survey wird abgeschlossen."
+    package_results || exit 1
+    [ "$SURVEY_SIG" = "INT" ] && exit 130
+    exit 143
+  fi
 }
 
 point() {
@@ -599,16 +620,69 @@ Wichtige Dateien:
 - aruba_clients.map
 - assessment-summary.txt
 EOF
-  if cmd_exists zip; then zip -r "${BASE}.zip" "$BASE" >/dev/null 2>&1; echo "${BASE}.zip"; else tar -czf "${BASE}.tar.gz" "$BASE" 2>/dev/null; echo "${BASE}.tar.gz"; fi
+  archive_run_dir
 }
 
-CMD="$1"; shift 2>/dev/null
+# archive_run_dir: archives $BASE from its parent directory (relative paths),
+# verifies the archive and prints its path as the last stdout line.
+# Returns 1 with "FEHLER: Archiv ..." on stderr if no valid archive was made.
+archive_run_dir() {
+  _ar_parent="$(dirname "$BASE")"; _ar_name="$(basename "$BASE")"
+  _ar_file=""; _ar_list="$(mktemp 2>/dev/null || echo "${TMPDIR:-/tmp}/igel_ar_list_$$")"
+  if cmd_exists zip && cmd_exists unzip; then
+    if (cd "$_ar_parent" && zip -r "${_ar_name}.zip" "$_ar_name") >/dev/null 2>&1 \
+       && unzip -l "${BASE}.zip" > "$_ar_list" 2>/dev/null; then
+      _ar_file="${BASE}.zip"
+    else
+      rm -f "${BASE}.zip" 2>/dev/null
+    fi
+  fi
+  if [ -z "$_ar_file" ] && cmd_exists tar; then
+    if (cd "$_ar_parent" && tar -czf "${_ar_name}.tar.gz" "$_ar_name") >/dev/null 2>&1 \
+       && tar -tzf "${BASE}.tar.gz" > "$_ar_list" 2>/dev/null; then
+      _ar_file="${BASE}.tar.gz"
+    else
+      rm -f "${BASE}.tar.gz" 2>/dev/null
+    fi
+  fi
+  if [ -n "$_ar_file" ] && [ -f "$BASE/roaming_survey.csv" ] && ! grep -q "${_ar_name}/roaming_survey.csv" "$_ar_list"; then
+    rm -f "$_ar_file" 2>/dev/null
+    _ar_file=""
+  fi
+  rm -f "$_ar_list" 2>/dev/null
+  if [ -z "$_ar_file" ]; then
+    echo "FEHLER: Archiv fuer $BASE konnte nicht erstellt oder nicht verifiziert werden." >&2
+    return 1
+  fi
+  echo "$_ar_file"
+}
+
+# validate_survey_args interval duration
+validate_survey_args() {
+  case "$1" in ''|*[!0-9]*) echo "FEHLER: interval muss eine ganze Zahl >= 1 sein (erhalten: '$1')." >&2; return 1 ;; esac
+  [ "$1" -ge 1 ] 2>/dev/null || { echo "FEHLER: interval muss eine ganze Zahl >= 1 sein (erhalten: '$1')." >&2; return 1; }
+  case "$2" in ''|*[!0-9]*) echo "FEHLER: duration_seconds muss eine ganze Zahl >= 0 sein (erhalten: '$2')." >&2; return 1 ;; esac
+  return 0
+}
+
+# package_existing dir: validates an existing run directory and archives it.
+package_existing() {
+  [ -n "$1" ] || { echo "FEHLER: package benoetigt ein Ausgabeverzeichnis (package <run_dir>)." >&2; return 2; }
+  [ -d "$1" ] || { echo "FEHLER: Verzeichnis nicht gefunden: $1" >&2; return 2; }
+  [ -n "$(find "$1" -type f 2>/dev/null | head -n 1)" ] || { echo "FEHLER: Verzeichnis enthaelt keine Dateien: $1" >&2; return 2; }
+  BASE="$(cd "$1" && pwd)" || return 2
+  RUN_TS="$(basename "$BASE" | sed 's/^igel_aruba_toolkit_//')"
+  package_results
+}
+
+CMD="${1:-}"; [ $# -gt 0 ] && shift
 case "$CMD" in
-  import) import_central_exports "${1:-}"; package_results ;;
-  assess) assess "${1:-wlan0}" "$2"; package_results ;;
-  survey) survey "${1:-wlan0}" "${2:-2}" "${3:-0}" "${4:-}" "${5:-walk}" "$6"; package_results ;;
-  point) point "${1:-wlan0}" "${2:-point}" "${3:-}" "$4"; package_results ;;
-  package) package_results ;;
+  import) init_run_dir; import_central_exports "${1:-}"; package_results || exit 1 ;;
+  assess) init_run_dir; assess "${1:-wlan0}" "$2"; package_results || exit 1 ;;
+  survey) validate_survey_args "${2:-2}" "${3:-0}" || exit 2
+          init_run_dir; survey "${1:-wlan0}" "${2:-2}" "${3:-0}" "${4:-}" "${5:-walk}" "$6"; package_results || exit 1 ;;
+  point) init_run_dir; point "${1:-wlan0}" "${2:-point}" "${3:-}" "$4"; package_results || exit 1 ;;
+  package) package_existing "${1:-}"; _pk_rc=$?; [ "$_pk_rc" -eq 0 ] || exit "$_pk_rc" ;;
   help|-h|--help|"") print_help ;;
-  *) echo "Unbekanntes Kommando: $CMD"; print_help; exit 1 ;;
+  *) echo "FEHLER: Unbekanntes Kommando: $CMD" >&2; print_help; exit 1 ;;
 esac
