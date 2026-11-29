@@ -66,3 +66,16 @@ archive_member() {
     *) tar -xzOf "$1" "$2" ;;
   esac
 }
+
+# csv_col file column_name [row]: value of a ';'-separated CSV column (by
+# header name) in data row N (default 1).
+csv_col() {
+  awk -F';' -v c="$2" -v r="${3:-1}" 'NR==1 {for (i = 1; i <= NF; i++) if ($i == c) k = i; next}
+    NR == r + 1 {print $k; exit}' "$1"
+}
+
+# copy_fixtures: private copy of the selected fixture dir (so a test may add
+# link.N.txt files); MOCK_FIXTURES points to the copy.
+copy_fixtures() {
+  cp -R "$MOCK_FIXTURES" "$T_TMP/fx" && MOCK_FIXTURES="$T_TMP/fx" && export MOCK_FIXTURES
+}

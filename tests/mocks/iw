@@ -1,6 +1,9 @@
 #!/bin/sh
 # Mock iw: prints fixture files from $MOCK_FIXTURES.
 # Usage seen by the toolkit: iw dev <if> link|info|scan | iw dev <if> station dump
+# Optional roam scenario: if MOCK_COUNTER (a file path) is set, each `link`
+# call increments it and prints link.<n>.txt when that file exists
+# (otherwise link.txt).
 f=""
 case "$3" in
   link) f=link.txt ;;
@@ -8,5 +11,10 @@ case "$3" in
   scan) f=scan.txt ;;
   station) f=station.txt ;;
 esac
+if [ "$3" = "link" ] && [ -n "$MOCK_COUNTER" ]; then
+  n=0; [ -f "$MOCK_COUNTER" ] && n="$(cat "$MOCK_COUNTER")"
+  n=$((n + 1)); echo "$n" > "$MOCK_COUNTER"
+  [ -f "$MOCK_FIXTURES/link.$n.txt" ] && f="link.$n.txt"
+fi
 [ -n "$f" ] && [ -n "$MOCK_FIXTURES" ] && [ -f "$MOCK_FIXTURES/$f" ] || exit 1
 cat "$MOCK_FIXTURES/$f"

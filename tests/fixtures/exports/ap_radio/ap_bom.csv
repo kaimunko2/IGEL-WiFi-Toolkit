@@ -1,0 +1,2 @@
+﻿Device Name,MAC,Model,Site,Group,IP Address,LLDP Neighbor,LLDP Port,Firmware Version,Serial,Status,Clients
+"APKAS001019","AA:BB:CC:DD:EE:00","AP-515","Kassel, Haus 1","grp;x","10.4.0.7","sw-kas-01","1/1/7","10.7.1","SN123","Up","3"
