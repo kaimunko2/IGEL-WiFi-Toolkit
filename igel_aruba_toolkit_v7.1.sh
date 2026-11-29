@@ -17,7 +17,8 @@
 #   ./igel_aruba_toolkit_v7.1.sh survey wlan0 2 600 10.10.10.50 "Station_A" /tmp/central_exports
 #   ./igel_aruba_toolkit_v7.1.sh survey wlan0 2 600 "" "Station_A"
 #   ./igel_aruba_toolkit_v7.1.sh assess wlan0 /tmp/central_exports
-#   ./igel_aruba_toolkit_v7.1.sh import /tmp/central_exports
+#   ./igel_aruba_toolkit_v7.1.sh import [export_dir] [iface]
+#   ./igel_aruba_toolkit_v7.1.sh package <run_dir>
 #   ./igel_aruba_toolkit_v7.1.sh help
 
 VERSION="7.1"
@@ -41,6 +42,7 @@ ROAM_TIMELINE="$BASE/roaming_timeline.csv"
 # Run directory and map files are created lazily by the commands that need
 # them (survey, point, assess, import); help and errors create nothing.
 init_run_dir() {
+  umask 077
   mkdir -p "$BASE" 2>/dev/null || { echo "FEHLER: Ausgabeordner $BASE kann nicht angelegt werden" >&2; exit 1; }
   : > "$AP_MAP"
   : > "$RADIO_MAP"
@@ -262,9 +264,9 @@ import_central_exports() {
 
   [ "$_ice_FOUND" -eq 0 ] && echo "INFO: Keine CSV-Dateien gefunden. Begehung laeuft nur mit Clientdaten." >> "$BASE/import.log"
 
-  sort -u "$AP_MAP" -o "$AP_MAP" 2>/dev/null
-  sort -u "$RADIO_MAP" -o "$RADIO_MAP" 2>/dev/null
-  sort -u "$CLIENT_MAP" -o "$CLIENT_MAP" 2>/dev/null
+  sort -u -o "$AP_MAP" "$AP_MAP" 2>/dev/null
+  sort -u -o "$RADIO_MAP" "$RADIO_MAP" 2>/dev/null
+  sort -u -o "$CLIENT_MAP" "$CLIENT_MAP" 2>/dev/null
 
   echo "AP Inventory: $(wc -l < "$AP_MAP" 2>/dev/null) Eintraege"
   echo "Radio List:   $(wc -l < "$RADIO_MAP" 2>/dev/null) Eintraege"
@@ -381,7 +383,7 @@ make_top_candidates_file() {
     _mtc_MARK=" "; [ "$(lower_mac "$_mtc_CBSSID")" = "$(lower_mac "$_mtc_CURRENT_BSSID")" ] && _mtc_MARK="*"
     printf "%s;%s;%s;%s;%s;%s;%s;%s\n" "$_mtc_CSCORE" "$_mtc_MARK" "$_mtc_CAP" "$_mtc_CBSSID" "$_mtc_CSIGNAL" "$_mtc_CCHAN" "$_mtc_CWIDTH" "$_mtc_CUTIL" >> "$_mtc_OUT"
   done
-  sort -t';' -k1,1nr "$_mtc_OUT" -o "$_mtc_OUT" 2>/dev/null
+  sort -t';' -k1,1nr -o "$_mtc_OUT" "$_mtc_OUT" 2>/dev/null
 }
 
 bar() {
@@ -648,6 +650,7 @@ point() {
 }
 
 package_results() {
+  umask 077
   cat > "$BASE/README.txt" <<EOF
 IGEL Aruba WLAN Field Analyzer v$VERSION
 Zeitpunkt: $RUN_TS
@@ -657,7 +660,8 @@ Exportstatus wird im Live-Dashboard angezeigt:
 - none: keine Exporte
 - partial: mindestens ein Export
 - ap+radio: AP- und Radio-Export vorhanden
-- full: AP-, Radio- und Client-Export vorhanden
+- full: AP-, Radio- und Client-Export vorhanden, und der eigene Client
+  kommt im Client-Export vor (sonst bleibt der Status ap+radio)
 
 Wichtige Dateien:
 - roaming_survey.csv
@@ -668,6 +672,7 @@ Wichtige Dateien:
 - roaming_timeline.csv
 - live_events.log
 - live_history.log
+- roaming_events.log
 - import.log
 - aruba_ap_inventory.map
 - aruba_radio.map
@@ -679,43 +684,64 @@ EOF
 
 # archive_run_dir: archives $BASE from its parent directory (relative paths),
 # verifies the archive and prints its path as the last stdout line.
-# Returns 1 with "FEHLER: Archiv ..." on stderr if no valid archive was made.
+# The archive is built under a temporary name and only moved over the final
+# name after verification, so a pre-existing archive is replaced atomically
+# and survives a failed run. Returns 1 with "FEHLER: Archiv ..." on stderr
+# if no valid archive was made.
 archive_run_dir() {
+  umask 077
   _ar_parent="$(dirname "$BASE")"; _ar_name="$(basename "$BASE")"
-  _ar_file=""; _ar_list="$(mktemp 2>/dev/null || echo "${TMPDIR:-/tmp}/igel_ar_list_$$")"
+  _ar_file=""; _ar_tmp=""; _ar_list="${BASE}.list.tmp$$"
   if cmd_exists zip && cmd_exists unzip; then
-    if (cd "$_ar_parent" && zip -r "${_ar_name}.zip" "$_ar_name") >/dev/null 2>&1 \
-       && unzip -l "${BASE}.zip" > "$_ar_list" 2>/dev/null; then
+    _ar_tmp="${BASE}.tmp$$.zip"
+    if (cd "$_ar_parent" && zip -r "${_ar_name}.tmp$$.zip" "$_ar_name") >/dev/null 2>&1 \
+       && unzip -l "$_ar_tmp" > "$_ar_list" 2>/dev/null \
+       && _ar_archive_ok; then
       _ar_file="${BASE}.zip"
     else
-      rm -f "${BASE}.zip" 2>/dev/null
+      rm -f "$_ar_tmp" 2>/dev/null
     fi
   fi
   if [ -z "$_ar_file" ] && cmd_exists tar; then
-    if (cd "$_ar_parent" && tar -czf "${_ar_name}.tar.gz" "$_ar_name") >/dev/null 2>&1 \
-       && tar -tzf "${BASE}.tar.gz" > "$_ar_list" 2>/dev/null; then
+    _ar_tmp="${BASE}.tmp$$.tar.gz"
+    if (cd "$_ar_parent" && tar -czf "${_ar_name}.tmp$$.tar.gz" "$_ar_name") >/dev/null 2>&1 \
+       && tar -tzf "$_ar_tmp" > "$_ar_list" 2>/dev/null \
+       && _ar_archive_ok; then
       _ar_file="${BASE}.tar.gz"
     else
-      rm -f "${BASE}.tar.gz" 2>/dev/null
+      rm -f "$_ar_tmp" 2>/dev/null
     fi
   fi
-  if [ -n "$_ar_file" ] && [ -f "$BASE/roaming_survey.csv" ] && ! grep -q "${_ar_name}/roaming_survey.csv" "$_ar_list"; then
-    rm -f "$_ar_file" 2>/dev/null
-    _ar_file=""
-  fi
   rm -f "$_ar_list" 2>/dev/null
-  if [ -z "$_ar_file" ]; then
-    echo "FEHLER: Archiv fuer $BASE konnte nicht erstellt oder nicht verifiziert werden." >&2
-    return 1
+  if [ -n "$_ar_file" ] && mv -f "$_ar_tmp" "$_ar_file" 2>/dev/null; then
+    echo "$_ar_file"
+    return 0
   fi
-  echo "$_ar_file"
+  rm -f "$_ar_tmp" 2>/dev/null
+  echo "FEHLER: Archiv fuer $BASE konnte nicht erstellt oder nicht verifiziert werden." >&2
+  return 1
+}
+
+# _ar_archive_ok: the verify listing must name <run>/roaming_survey.csv when
+# the run directory has one (uses _ar_name/_ar_list of archive_run_dir).
+_ar_archive_ok() {
+  [ -f "$BASE/roaming_survey.csv" ] || return 0
+  grep -q "${_ar_name}/roaming_survey.csv" "$_ar_list"
 }
 
 # validate_survey_args interval duration
+# Normalises both values to plain decimal (leading zeros stripped, at most 9
+# digits) and returns them in SURVEY_INTERVAL / SURVEY_DURATION.
 validate_survey_args() {
-  case "$1" in ''|*[!0-9]*) echo "FEHLER: interval muss eine ganze Zahl >= 1 sein (erhalten: '$1')." >&2; return 1 ;; esac
-  [ "$1" -ge 1 ] 2>/dev/null || { echo "FEHLER: interval muss eine ganze Zahl >= 1 sein (erhalten: '$1')." >&2; return 1; }
-  case "$2" in ''|*[!0-9]*) echo "FEHLER: duration_seconds muss eine ganze Zahl >= 0 sein (erhalten: '$2')." >&2; return 1 ;; esac
+  _vs_i="$1"; _vs_d="$2"
+  case "$_vs_i" in ''|*[!0-9]*) echo "FEHLER: interval muss eine ganze Zahl >= 1 sein (erhalten: '$1')." >&2; return 1 ;; esac
+  case "$_vs_d" in ''|*[!0-9]*) echo "FEHLER: duration_seconds muss eine ganze Zahl >= 0 sein (erhalten: '$2')." >&2; return 1 ;; esac
+  while :; do case "$_vs_i" in 0?*) _vs_i="${_vs_i#0}" ;; *) break ;; esac; done
+  while :; do case "$_vs_d" in 0?*) _vs_d="${_vs_d#0}" ;; *) break ;; esac; done
+  [ "${#_vs_i}" -le 9 ] || { echo "FEHLER: interval ist zu gross (maximal 9 Stellen, erhalten: '$1')." >&2; return 1; }
+  [ "${#_vs_d}" -le 9 ] || { echo "FEHLER: duration_seconds ist zu gross (maximal 9 Stellen, erhalten: '$2')." >&2; return 1; }
+  [ "$_vs_i" -ge 1 ] 2>/dev/null || { echo "FEHLER: interval muss eine ganze Zahl >= 1 sein (erhalten: '$1')." >&2; return 1; }
+  SURVEY_INTERVAL="$_vs_i"; SURVEY_DURATION="$_vs_d"
   return 0
 }
 
@@ -723,6 +749,7 @@ validate_survey_args() {
 package_existing() {
   [ -n "$1" ] || { echo "FEHLER: package benoetigt ein Ausgabeverzeichnis (package <run_dir>)." >&2; return 2; }
   [ -d "$1" ] || { echo "FEHLER: Verzeichnis nicht gefunden: $1" >&2; return 2; }
+  case "$(basename "$1")" in igel_aruba_toolkit_*) ;; *) echo "FEHLER: package akzeptiert nur Laufverzeichnisse mit dem Namen igel_aruba_toolkit_* (erhalten: $1)." >&2; return 2 ;; esac
   [ -n "$(find "$1" -type f 2>/dev/null | head -n 1)" ] || { echo "FEHLER: Verzeichnis enthaelt keine Dateien: $1" >&2; return 2; }
   BASE="$(cd "$1" && pwd)" || return 2
   RUN_TS="$(basename "$BASE" | sed 's/^igel_aruba_toolkit_//')"
@@ -734,7 +761,7 @@ case "$CMD" in
   import) init_run_dir; import_central_exports "${1:-}" "${2:-wlan0}"; package_results || exit 1 ;;
   assess) init_run_dir; assess "${1:-wlan0}" "$2"; package_results || exit 1 ;;
   survey) validate_survey_args "${2:-2}" "${3:-0}" || exit 2
-          init_run_dir; survey "${1:-wlan0}" "${2:-2}" "${3:-0}" "${4:-}" "${5:-walk}" "$6"; package_results || exit 1 ;;
+          init_run_dir; survey "${1:-wlan0}" "$SURVEY_INTERVAL" "$SURVEY_DURATION" "${4:-}" "${5:-walk}" "$6"; package_results || exit 1 ;;
   point) init_run_dir; point "${1:-wlan0}" "${2:-point}" "${3:-}" "$4"; package_results || exit 1 ;;
   package) package_existing "${1:-}"; _pk_rc=$?; [ "$_pk_rc" -eq 0 ] || exit "$_pk_rc" ;;
   help|-h|--help|"") print_help ;;

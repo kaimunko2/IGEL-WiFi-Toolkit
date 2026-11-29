@@ -26,7 +26,7 @@ Aenderungen stehen in `igel_aruba_toolkit_v7.1.sh`.
 |---|---|
 | `survey` | Kontinuierliche Messung mit Live-Dashboard. `interval` ganze Zahl >= 1 (Standard 2), `duration_s` ganze Zahl >= 0 (0 = bis Ctrl+C, Standard 0), `location` Freitext (Standard `walk`). |
 | `point` | Einzelmessung fuer einen Messpunkt. |
-| `assess` | Geraeteanalyse (Treiber, Profil, Journal) in `assessment-summary.txt`. |
+| `assess` | Geraeteanalyse (Treiber, Profil, Journal): schreibt rund 20 `*.txt`-Dateien plus `assessment-summary.txt`. |
 | `import [dir] [iface]` | Nur die Central-Exporte einlesen. `iface` (Standard `wlan0`) bestimmt die eigene MAC fuer den Client-Filter. |
 | `package <run_dir>` | Archiviert ein vorhandenes Laufverzeichnis (ZIP, sonst TAR.GZ). |
 | `help` | Hilfe. Ohne Argument ebenfalls Hilfe (Exit 0), es wird kein Laufverzeichnis angelegt. |
@@ -42,9 +42,11 @@ Umgebungsvariable `IGEL_TOOLKIT_OUTDIR`: Elternverzeichnis der Laufverzeichnisse
 
 Ausgabedateien: `roaming_survey.csv`, `roaming_events.csv`, `rf_health.csv`,
 `ap_neighbors.csv`, `client_history.csv`, `roaming_timeline.csv`,
-`live_events.log`, `import.log`, `aruba_ap_inventory.map`, `aruba_radio.map`,
+`live_events.log`, `live_history.log`, `roaming_events.log`, `import.log`, `aruba_ap_inventory.map`, `aruba_radio.map`,
 `aruba_clients.map`. Alle CSV-Dateien sind `;`-getrennt; Freitextfelder
 werden von `;`, CR und LF bereinigt (durch Leerzeichen ersetzt).
+Exportstatus `full` gilt nur, wenn der eigene Client im Client-Export
+vorkommt; sonst bleibt er `ap+radio`.
 
 ### Central-Exporte
 
@@ -76,9 +78,6 @@ Archiv. Ist die eigene MAC unbekannt, wird keine Client-Zeile gespeichert.
 | Ctrl+C / SIGTERM beim `survey` erzeugt trotzdem ein Archiv | Abbruch hinterliess ein nicht archiviertes Verzeichnis mit Temp-Dateien. |
 | `help` und Aufruf ohne Argument legen kein Laufverzeichnis an; Aufruf ohne Argument zeigt Hilfe mit Exit 0 | v7 legte beim Laden Verzeichnis und Maps an; `shift` ohne Argument beendete dash mit Exit 2. |
 
-(Die letzten fuenf Zeilen sind Aenderungen aus Task 2 des Plans und gelten
-nach dem Zusammenfuehren der Zweige.)
-
 ## Tests
 
 ```
@@ -105,6 +104,12 @@ liegen unter `tests/fixtures/`. Exit-Status 1 bei jedem Fehlschlag.
 - Der Health-Score ist eine nicht validierte Heuristik.
 - Die Ausgabe von `assess` (NetworkManager-Profil, Journal) muss vor der
   Weitergabe geprueft werden; sie kann sensible Daten enthalten.
+- Ein doppeltes Anfuehrungszeichen mitten in einem nicht in Anfuehrungszeichen
+  stehenden CSV-Feld wird als Anfuehrungs-Umschaltung gewertet (Spalten
+  koennen sich verschieben).
+- SSIDs mit `;`, Backslash oder fuehrenden/nachgestellten Leerzeichen werden
+  nicht zuverlaessig gegen den Scan abgeglichen (kann 0 sichtbare APs bzw.
+  ein falsches NO_ROAM_CANDIDATE ergeben); unveraendert gegenueber v7.
 - Zeilenumbrueche innerhalb von Feldern in Anfuehrungszeichen werden im
   CSV-Import nicht unterstuetzt.
 - Die Tests liefen nur mit Mocks; es gab noch keinen Feldtest auf IGEL OS.
