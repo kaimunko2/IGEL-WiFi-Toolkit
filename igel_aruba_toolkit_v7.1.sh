@@ -47,7 +47,7 @@ cmd_exists() { command -v "$1" >/dev/null 2>&1; }
 safe_name() { echo "$1" | sed 's/[^A-Za-z0-9_.-]/_/g'; }
 lower_mac() { echo "$1" | tr 'A-F' 'a-f'; }
 mac_prefix5() { echo "$1" | tr 'A-F' 'a-f' | awk -F: '{print $1":"$2":"$3":"$4":"$5}'; }
-csv_escape() { echo "$1" | tr '\r\n;' '   '; }
+csv_escape() { printf '%s' "$1" | tr '\r\n;' '   '; }
 
 print_help() {
   cat <<EOF
@@ -150,58 +150,111 @@ detect_csv_type() {
   echo "unknown"
 }
 
+# Shared awk source for all Central CSV imports (POSIX awk, no \x escapes).
+# Handles quoted fields with commas and "" escapes, UTF-8 BOM (passed in -v bom),
+# CRLF (-v cr), any column order, case-insensitive trimmed headers.
+# Not supported: line breaks inside quoted fields.
+# The program that uses it must define emit(); val("HEADER NAME") returns the
+# trimmed value of that column in the current row (";" replaced by " ", because
+# the .map files are ";"-separated). Missing columns give "".
+CSV_AWK_LIB='
+function csv_trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
+function csv_split(line, arr,   n, i, c, inq, cur, len) {
+  split("", arr); n = 0; cur = ""; inq = 0; len = length(line)
+  for (i = 1; i <= len; i++) {
+    c = substr(line, i, 1)
+    if (inq) {
+      if (c == "\"") { if (substr(line, i + 1, 1) == "\"") { cur = cur "\""; i++ } else inq = 0 }
+      else cur = cur c
+    } else if (c == "\"") inq = 1
+    else if (c == ",") { arr[++n] = cur; cur = "" }
+    else cur = cur c
+  }
+  arr[++n] = cur
+  return n
+}
+function val(name,   v) {
+  if (!(name in idx)) return ""
+  v = csv_trim(f[idx[name]]); gsub(/;/, " ", v); return v
+}
+{
+  line = $0
+  if (NR == 1 && bom != "" && index(line, bom) == 1) line = substr(line, length(bom) + 1)
+  if (substr(line, length(line), 1) == cr) line = substr(line, 1, length(line) - 1)
+  nf = csv_split(line, f)
+  if (NR == 1) { for (i = 1; i <= nf; i++) { h = toupper(csv_trim(f[i])); if (!(h in idx)) idx[h] = i }; next }
+  if (csv_trim(line) == "") next
+  emit()
+}
+'
+
+# run_csv_awk file 'function emit() {...}' [extra awk args, e.g. -v x=y]
+run_csv_awk() {
+  _rca_FILE="$1"; _rca_PROG="$2"; shift 2
+  awk -v bom="$(printf '\357\273\277')" -v cr="$(printf '\r')" "$@" "$CSV_AWK_LIB $_rca_PROG" "$_rca_FILE"
+}
+
 import_ap_csv() {
-  awk -F',' '
-  function norm(s){gsub(/^\xef\xbb\xbf/,"",s);gsub(/"/,"",s);gsub(/^[ \t]+|[ \t]+$/,"",s);return toupper(s)}
-  function clean(s){gsub(/^\xef\xbb\xbf/,"",s);gsub(/"/,"",s);gsub(/^[ \t]+|[ \t]+$/,"",s);return s}
-  function val(n){return (idx[n]?clean($idx[n]):"")}
-  NR==1{for(i=1;i<=NF;i++)idx[norm($i)]=i;next}
-  NR>1{ap=val("DEVICE NAME");mac=tolower(val("MAC"));if(ap!=""&&mac!="")print ap ";" mac ";" val("MODEL") ";" val("SITE") ";" val("GROUP") ";" val("FIRMWARE VERSION") ";" val("LLDP NEIGHBOR") ";" val("LLDP PORT") ";" val("IP ADDRESS") ";" val("SERIAL") ";" val("STATUS") ";" val("CLIENTS")}' "$1" >> "$AP_MAP"
+  run_csv_awk "$1" '
+  function emit(   ap, mac) {
+    ap = val("DEVICE NAME"); mac = tolower(val("MAC"))
+    if (ap != "" && mac != "") print ap ";" mac ";" val("MODEL") ";" val("SITE") ";" val("GROUP") ";" val("FIRMWARE VERSION") ";" val("LLDP NEIGHBOR") ";" val("LLDP PORT") ";" val("IP ADDRESS") ";" val("SERIAL") ";" val("STATUS") ";" val("CLIENTS")
+  }' >> "$AP_MAP"
 }
 
 import_radio_csv() {
-  awk -F',' '
-  function norm(s){gsub(/^\xef\xbb\xbf/,"",s);gsub(/"/,"",s);gsub(/^[ \t]+|[ \t]+$/,"",s);return toupper(s)}
-  function clean(s){gsub(/^\xef\xbb\xbf/,"",s);gsub(/"/,"",s);gsub(/^[ \t]+|[ \t]+$/,"",s);return s}
-  function val(n){return (idx[n]?clean($idx[n]):"")}
-  NR==1{for(i=1;i<=NF;i++)idx[norm($i)]=i;next}
-  NR>1{ap=val("ACCESS POINT");mac=tolower(val("RADIO MAC ADDRESS"));if(ap!=""&&mac!=""&&mac!="-")print ap ";" mac ";" val("BAND") ";" val("BANDWIDTH") ";" val("CHANNEL") ";" val("UTILIZATION (%)") ";" val("POWER (DBM)") ";" val("NOISE FLOOR (DBM)") ";" val("STATUS") ";" val("CHANNEL CHANGES") ";" val("POWER CHANGES")}' "$1" >> "$RADIO_MAP"
+  run_csv_awk "$1" '
+  function emit(   ap, mac) {
+    ap = val("ACCESS POINT"); mac = tolower(val("RADIO MAC ADDRESS"))
+    if (ap != "" && mac != "" && mac != "-") print ap ";" mac ";" val("BAND") ";" val("BANDWIDTH") ";" val("CHANNEL") ";" val("UTILIZATION (%)") ";" val("POWER (DBM)") ";" val("NOISE FLOOR (DBM)") ";" val("STATUS") ";" val("CHANNEL CHANGES") ";" val("POWER CHANGES")
+  }' >> "$RADIO_MAP"
 }
 
+# import_client_csv file own_mac: keeps only the row of the own client (data
+# minimisation); other clients are never stored. No own MAC -> nothing kept.
 import_client_csv() {
-  awk -F',' '
-  function norm(s){gsub(/^\xef\xbb\xbf/,"",s);gsub(/"/,"",s);gsub(/^[ \t]+|[ \t]+$/,"",s);return toupper(s)}
-  function clean(s){gsub(/^\xef\xbb\xbf/,"",s);gsub(/"/,"",s);gsub(/^[ \t]+|[ \t]+$/,"",s);return s}
-  function val(n){return (idx[n]?clean($idx[n]):"")}
-  NR==1{for(i=1;i<=NF;i++)idx[norm($i)]=i;next}
-  NR>1{cmac=tolower(val("MAC ADDRESS"));bssid=tolower(val("BSSID"));if(cmac!=""||bssid!="")print val("CLIENT NAME") ";" cmac ";" val("CLIENT TYPE") ";" val("CLIENT STATUS") ";" val("IP ADDRESS") ";" val("AP NAME") ";" tolower(val("AP MAC ADDRESS")) ";" val("SSID") ";" bssid ";" val("CHANNEL") ";" val("BAND") ";" val("MAX SPEED") ";" val("TX SPEED") ";" val("RX SPEED") ";" val("SNR") ";" val("CLIENT HEALTH") ";" val("AUTH STATE") ";" val("OS") ";" val("CONNECTED SINCE") ";" val("CAPABILITIES")}' "$1" >> "$CLIENT_MAP"
+  _icc_COUNT="$BASE/.client_count"
+  run_csv_awk "$1" '
+  function emit(   cmac, bssid) {
+    read++
+    cmac = tolower(val("MAC ADDRESS")); bssid = tolower(val("BSSID"))
+    if (own == "" || cmac != own) return
+    if (cmac != "" || bssid != "") { kept++; print val("CLIENT NAME") ";" cmac ";" val("CLIENT TYPE") ";" val("CLIENT STATUS") ";" val("IP ADDRESS") ";" val("AP NAME") ";" tolower(val("AP MAC ADDRESS")) ";" val("SSID") ";" bssid ";" val("CHANNEL") ";" val("BAND") ";" val("MAX SPEED") ";" val("TX SPEED") ";" val("RX SPEED") ";" val("SNR") ";" val("CLIENT HEALTH") ";" val("AUTH STATE") ";" val("OS") ";" val("CONNECTED SINCE") ";" val("CAPABILITIES") }
+  }
+  END { print read + 0, kept + 0 > cnt }' -v own="$(lower_mac "$2")" -v cnt="$_icc_COUNT" >> "$CLIENT_MAP"
+  _icc_READ=0; _icc_KEPT=0
+  [ -f "$_icc_COUNT" ] && read -r _icc_READ _icc_KEPT < "$_icc_COUNT"
+  rm -f "$_icc_COUNT"
+  _icc_NOTE=""; [ -z "$2" ] && _icc_NOTE=" (eigene MAC unbekannt, nichts gespeichert)"
+  echo "Clients $1: $_icc_READ Zeilen gelesen, $_icc_KEPT behalten (nur eigener Client)$_icc_NOTE" >> "$BASE/import.log"
 }
 
 import_central_exports() {
-  DIR="$1"
+  _ice_DIR="$1"; _ice_IFACE="${2:-wlan0}"
   : > "$AP_MAP"; : > "$RADIO_MAP"; : > "$CLIENT_MAP"; : > "$BASE/import.log"
 
-  if [ -z "$DIR" ] || [ ! -d "$DIR" ]; then
+  if [ -z "$_ice_DIR" ] || [ ! -d "$_ice_DIR" ]; then
     echo "INFO: Kein Exportverzeichnis angegeben oder nicht vorhanden. Begehung laeuft nur mit Clientdaten." | tee -a "$BASE/import.log"
     return
   fi
 
-  echo "Importiere Aruba Central Exporte aus: $DIR"
-  FOUND=0
-  for FILE in "$DIR"/*.csv "$DIR"/*.CSV; do
-    [ -f "$FILE" ] || continue
-    FOUND=1
-    TYPE="$(detect_csv_type "$FILE")"
-    echo "$(date) $TYPE $FILE" >> "$BASE/import.log"
-    case "$TYPE" in
-      ap) import_ap_csv "$FILE" ;;
-      radio) import_radio_csv "$FILE" ;;
-      client) import_client_csv "$FILE" ;;
-      *) echo "unknown $FILE" >> "$BASE/import.log" ;;
+  echo "Importiere Aruba Central Exporte aus: $_ice_DIR"
+  _ice_OWN_MAC="$(get_own_wlan_mac "$_ice_IFACE")"
+  _ice_FOUND=0
+  for _ice_FILE in "$_ice_DIR"/*.csv "$_ice_DIR"/*.CSV; do
+    [ -f "$_ice_FILE" ] || continue
+    _ice_FOUND=1
+    _ice_TYPE="$(detect_csv_type "$_ice_FILE")"
+    echo "$(date) $_ice_TYPE $_ice_FILE" >> "$BASE/import.log"
+    case "$_ice_TYPE" in
+      ap) import_ap_csv "$_ice_FILE" ;;
+      radio) import_radio_csv "$_ice_FILE" ;;
+      client) import_client_csv "$_ice_FILE" "$_ice_OWN_MAC" ;;
+      *) echo "unknown $_ice_FILE" >> "$BASE/import.log" ;;
     esac
   done
 
-  [ "$FOUND" -eq 0 ] && echo "INFO: Keine CSV-Dateien gefunden. Begehung laeuft nur mit Clientdaten." >> "$BASE/import.log"
+  [ "$_ice_FOUND" -eq 0 ] && echo "INFO: Keine CSV-Dateien gefunden. Begehung laeuft nur mit Clientdaten." >> "$BASE/import.log"
 
   sort -u "$AP_MAP" -o "$AP_MAP" 2>/dev/null
   sort -u "$RADIO_MAP" -o "$RADIO_MAP" 2>/dev/null
@@ -345,7 +398,7 @@ append_event_if_changed() {
   if [ "$_ae_OLD" != "$_ae_NEW" ]; then
     echo "$_ae_NEW" > "$_ae_FILE"
     echo "$_ae_TS  $_ae_TEXT" >> "$EVENT_LOG"
-    echo "$_ae_TS;$_ae_TEXT" >> "$ROAM_TIMELINE"
+    echo "$_ae_TS;$(csv_escape "$_ae_TEXT")" >> "$ROAM_TIMELINE"
     tail -8 "$EVENT_LOG" > "$EVENT_LOG.tmp" 2>/dev/null && mv "$EVENT_LOG.tmp" "$EVENT_LOG"
   fi
 }
@@ -485,10 +538,10 @@ single_measurement() {
     PREV_AP="$(echo "$PREV_LINE" | awk -F';' '{print $1}')"; PREV_RSSI="$(echo "$PREV_LINE" | awk -F';' '{print $2}')"; PREV_TX="$(echo "$PREV_LINE" | awk -F';' '{print $3}')"; PREV_RX="$(echo "$PREV_LINE" | awk -F';' '{print $4}')"; PREV_RET="$(echo "$PREV_LINE" | awk -F';' '{print $5}')"; PREV_HEALTH="$(echo "$PREV_LINE" | awk -F';' '{print $6}')"
     RATING="OK"
     [ "$RSSI" -lt -72 ] 2>/dev/null && RATING="LATE_OR_WEAK"
-    echo "$TS_NOW;$LOCATION;$PREV_AP;$LAST_BSSID;$AP_NAME;$BSSID;$PREV_RSSI;$RSSI;$PREV_TX;$TXMBPS;$PREV_RX;$RXMBPS;$PREV_RET;$RETRIES_PER_SEC;$PREV_HEALTH;$HEALTH;$RATING" >> "$ROAM_EVENTS"
+    echo "$TS_NOW;$(csv_escape "$LOCATION");$(csv_escape "$PREV_AP");$LAST_BSSID;$(csv_escape "$AP_NAME");$BSSID;$PREV_RSSI;$RSSI;$PREV_TX;$TXMBPS;$PREV_RX;$RXMBPS;$PREV_RET;$RETRIES_PER_SEC;$PREV_HEALTH;$HEALTH;$RATING" >> "$ROAM_EVENTS"
     echo "$TS_NOW ROAM $LAST_BSSID -> $BSSID at $LOCATION RSSI=$RSSI TX=$TXMBPS RX=$RXMBPS rating=$RATING" >> "$LOG"
     echo "$TS_NOW  ROAM $PREV_AP -> $AP_NAME  RSSI $PREV_RSSI -> $RSSI  TX $PREV_TX -> $TXMBPS  H $PREV_HEALTH -> $HEALTH" >> "$EVENT_LOG"
-    echo "$TS_NOW;ROAM $PREV_AP -> $AP_NAME RSSI $PREV_RSSI -> $RSSI TX $PREV_TX -> $TXMBPS HEALTH $PREV_HEALTH -> $HEALTH" >> "$ROAM_TIMELINE"
+    echo "$TS_NOW;ROAM $(csv_escape "$PREV_AP") -> $(csv_escape "$AP_NAME") RSSI $PREV_RSSI -> $RSSI TX $PREV_TX -> $TXMBPS HEALTH $PREV_HEALTH -> $HEALTH" >> "$ROAM_TIMELINE"
   fi
   [ -n "$BSSID" ] && echo "$BSSID" > "$LAST_BSSID_FILE"
 
@@ -496,11 +549,11 @@ single_measurement() {
 
   echo "$TS_NOW;$(csv_escape "$LOCATION");SUMMARY;$HEALTH;$STATE;$(csv_escape "$SSID");$BSSID;$(csv_escape "$AP_NAME");$(csv_escape "$AP_MODEL");$(csv_escape "$AP_SITE");$(csv_escape "$AP_GROUP");$(csv_escape "$AP_FW");$(csv_escape "$AP_LLDP");$(csv_escape "$AP_PORT");$(csv_escape "$RADIO_BAND");$(csv_escape "$RADIO_CHANNEL");$(csv_escape "$RADIO_WIDTH");$(csv_escape "$RADIO_POWER");$(csv_escape "$RADIO_UTIL");$(csv_escape "$RADIO_NOISE");$FREQ;$CUR_CHANNEL;$WIDTH;$RSSI;$SIGNAL_AVG;$BEACON_AVG;$TXMBPS;$RXMBPS;$(csv_escape "$TXPHY");$(csv_escape "$RXPHY");$TXMCS;$RXMCS;$TXNSS;$RXNSS;$(csv_escape "$TXRATE");$(csv_escape "$RXRATE");$RETRY_DELTA;$RETRIES_PER_SEC;$TX_FAILED;$VISIBLE_AP_COUNT;$VISIBLE_GOOD_AP_COUNT;$BEST_BSSID;$(csv_escape "$BEST_AP");$BEST_RSSI;$SECOND_BSSID;$(csv_escape "$SECOND_AP");$SECOND_RSSI;$ROAM;$GW_PING;$TARGET_PING;$(csv_escape "$C_TX");$(csv_escape "$C_RX");$(csv_escape "$C_SNR");$(csv_escape "$C_HEALTH");$(csv_escape "$C_AUTH");$WARN" >> "$OUT"
 
-  echo "$TS_NOW;$LOCATION;$STATE;$SSID;$BSSID;$AP_NAME;$RSSI;$SIGNAL_AVG;$TXMBPS;$RXMBPS;$TXPHY;$RXPHY;$TXMCS;$RXMCS;$TXNSS;$RXNSS;$RETRY_DELTA;$RETRIES_PER_SEC;$HEALTH;$GW_PING;$TARGET_PING;$WARN" >> "$CLIENT_HISTORY"
-  echo "$TS_NOW;$AP_NAME;$BSSID;$RADIO_BAND;$RADIO_CHANNEL;$RADIO_WIDTH;$RADIO_POWER;$RADIO_UTIL;$RADIO_NOISE;$HEALTH;$EXPORT_STATE" >> "$RF_HEALTH"
+  echo "$TS_NOW;$(csv_escape "$LOCATION");$STATE;$(csv_escape "$SSID");$BSSID;$(csv_escape "$AP_NAME");$RSSI;$SIGNAL_AVG;$TXMBPS;$RXMBPS;$(csv_escape "$TXPHY");$(csv_escape "$RXPHY");$TXMCS;$RXMCS;$TXNSS;$RXNSS;$RETRY_DELTA;$RETRIES_PER_SEC;$HEALTH;$GW_PING;$TARGET_PING;$(csv_escape "$WARN")" >> "$CLIENT_HISTORY"
+  echo "$TS_NOW;$(csv_escape "$AP_NAME");$BSSID;$(csv_escape "$RADIO_BAND");$(csv_escape "$RADIO_CHANNEL");$(csv_escape "$RADIO_WIDTH");$(csv_escape "$RADIO_POWER");$(csv_escape "$RADIO_UTIL");$(csv_escape "$RADIO_NOISE");$HEALTH;$EXPORT_STATE" >> "$RF_HEALTH"
 
   while IFS=";" read CSCORE MARK CAP CBSSID CSIGNAL CCHAN CWIDTH CUTIL; do
-    echo "$TS_NOW;$LOCATION;$AP_NAME;$BSSID;$CAP;$CBSSID;$CSIGNAL;$CCHAN;$CWIDTH;$CUTIL;$CSCORE" >> "$AP_NEIGHBORS"
+    echo "$TS_NOW;$(csv_escape "$LOCATION");$(csv_escape "$AP_NAME");$BSSID;$(csv_escape "$CAP");$CBSSID;$CSIGNAL;$CCHAN;$CWIDTH;$CUTIL;$CSCORE" >> "$AP_NEIGHBORS"
   done < "$TMP_CAND"
 
   append_history "$TS_NOW" "$AP_NAME" "$RSSI" "$TXMBPS" "$RXMBPS" "$RETRIES_PER_SEC" "$HEALTH" "$WARN"
@@ -513,7 +566,7 @@ single_measurement() {
 }
 
 assess() {
-  IFACE="${1:-wlan0}"; EXPORT_DIR="$2"; import_central_exports "$EXPORT_DIR"
+  IFACE="${1:-wlan0}"; EXPORT_DIR="$2"; import_central_exports "$EXPORT_DIR" "$IFACE"
   echo "Starte Geraeteanalyse fuer Interface $IFACE ..."
   ACTIVE_CONN="$(get_active_conn "$IFACE")"
   cmd_exists date && run_cmd "date" date
@@ -543,7 +596,7 @@ EOF
 
 survey() {
   IFACE="${1:-wlan0}"; INTERVAL="${2:-2}"; DURATION="${3:-0}"; TARGET="${4:-}"; LOCATION="${5:-walk}"; EXPORT_DIR="$6"
-  import_central_exports "$EXPORT_DIR"
+  import_central_exports "$EXPORT_DIR" "$IFACE"
   EXPORT_STATE="none"
   [ -s "$AP_MAP" ] || [ -s "$RADIO_MAP" ] || [ -s "$CLIENT_MAP" ] && EXPORT_STATE="partial"
   [ -s "$AP_MAP" ] && [ -s "$RADIO_MAP" ] && EXPORT_STATE="ap+radio"
@@ -564,7 +617,7 @@ survey() {
 
 point() {
   IFACE="${1:-wlan0}"; LOCATION="${2:-point}"; TARGET="${3:-}"; EXPORT_DIR="$4"
-  import_central_exports "$EXPORT_DIR"
+  import_central_exports "$EXPORT_DIR" "$IFACE"
   EXPORT_STATE="none"; [ -s "$AP_MAP" ] || [ -s "$RADIO_MAP" ] || [ -s "$CLIENT_MAP" ] && EXPORT_STATE="partial"
   OUT="$BASE/point_$(safe_name "$LOCATION").csv"; LOG="$BASE/point_$(safe_name "$LOCATION").log"; LAST_BSSID_FILE="$BASE/.point_last_bssid"; LAST_RETRIES_FILE="$BASE/.point_last_retries"
   : > "$EVENT_LOG"; : > "$HISTORY_LOG"; survey_header "$OUT"; write_headers
@@ -604,7 +657,7 @@ EOF
 
 CMD="$1"; shift 2>/dev/null
 case "$CMD" in
-  import) import_central_exports "${1:-}"; package_results ;;
+  import) import_central_exports "${1:-}" "${2:-wlan0}"; package_results ;;
   assess) assess "${1:-wlan0}" "$2"; package_results ;;
   survey) survey "${1:-wlan0}" "${2:-2}" "${3:-0}" "${4:-}" "${5:-walk}" "$6"; package_results ;;
   point) point "${1:-wlan0}" "${2:-point}" "${3:-}" "$4"; package_results ;;
